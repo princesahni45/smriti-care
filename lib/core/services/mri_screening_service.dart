@@ -61,11 +61,18 @@ class MriScreeningService {
 
       try {
         final uri = Uri.parse('$clean${ApiConfig.healthEndpoint}');
-        final response =
-            await http.get(uri).timeout(const Duration(seconds: 2));
+        final response = await http
+            .get(uri)
+            .timeout(const Duration(seconds: ApiConfig.healthTimeoutSeconds));
         if (response.statusCode == 200) {
-          _apiBaseUrl = clean;
-          return true;
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map<String, dynamic>) {
+            final status = decoded['status']?.toString().toLowerCase();
+            if (status == 'online' || status == 'ok' || status == 'healthy') {
+              _apiBaseUrl = clean;
+              return true;
+            }
+          }
         }
       } catch (_) {
         // Try next fallback URL

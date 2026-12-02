@@ -122,13 +122,12 @@ describe('Smriti Care — Firestore Security Rules Test Suite', () => {
     });
   });
 
-  // ── Priority 2 & 3: Code Redemption & Session Immutability ──────────────────
+  // ── Priority 2 & 3: Server-Only Code Redemption & Session Immutability ───────
 
-  describe('Priority 2 & 3: Atomic Code Redemption & Session Immutability', () => {
+  describe('Priority 2 & 3: Server-Only Redemption & Session Immutability', () => {
     const validFutureTimestamp = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    const expiredTimestamp = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
-    it('Allows atomic batch redemption for valid unlinked code', async () => {
+    it('Denies direct client batch redemption (server-only via verifyAndLinkPatientCode)', async () => {
       await testEnv.withSecurityRulesDisabled(async (context) => {
         await context.firestore().collection('patientAccessCodes').doc('SMR-7777-AA').set({
           code: 'SMR-7777-AA',
@@ -157,72 +156,61 @@ describe('Smriti Care — Firestore Security Rules Test Suite', () => {
         linkedAt: new Date().toISOString(),
       });
 
-      await assertSucceeds(batch.commit());
+      await assertFails(batch.commit());
     });
 
-    it('Denies redemption of an expired access code', async () => {
+    it('Denies direct client writes to patientSessions and patientAccessCodes', async () => {
       await testEnv.withSecurityRulesDisabled(async (context) => {
-        await context.firestore().collection('patientAccessCodes').doc('SMR-EXPD-99').set({
-          code: 'SMR-EXPD-99',
+        await context.firestore().collection('patientAccessCodes').doc('SMR-DIRECT-1').set({
+          code: 'SMR-DIRECT-1',
           patientId: 'patient_beta',
           caregiverId: 'cg_01',
           isActive: true,
           isLinked: false,
-          expiresAtTimestamp: expiredTimestamp,
-        });
-      });
-
-      const patientContext = testEnv.authenticatedContext('patient_device_exp');
-      const db = patientContext.firestore();
-      const batch = db.batch();
-
-      batch.set(db.collection('patientSessions').doc('patient_device_exp'), {
-        patientId: 'patient_beta',
-        code: 'SMR-EXPD-99',
-        anonymousUid: 'patient_device_exp',
-        isLinked: true,
-      });
-
-      batch.update(db.collection('patientAccessCodes').doc('SMR-EXPD-99'), {
-        isLinked: true,
-        linkedUid: 'patient_device_exp',
-        linkedAt: new Date().toISOString(),
-      });
-
-      await assertFails(batch.commit());
-    });
-
-    it('Denies reuse of an already-linked access code', async () => {
-      await testEnv.withSecurityRulesDisabled(async (context) => {
-        await context.firestore().collection('patientAccessCodes').doc('SMR-USED-01').set({
-          code: 'SMR-USED-01',
-          patientId: 'patient_gamma',
-          caregiverId: 'cg_01',
-          isActive: true,
-          isLinked: true,
-          linkedUid: 'prior_device_uid',
           expiresAtTimestamp: validFutureTimestamp,
         });
       });
 
-      const secondDeviceContext = testEnv.authenticatedContext('second_device_uid');
-      const db = secondDeviceContext.firestore();
-      const batch = db.batch();
+      const patientContext = testEnv.authenticatedContext('patient_device_direct');
+      const db = patientContext.firestore();
 
-      batch.set(db.collection('patientSessions').doc('second_device_uid'), {
-        patientId: 'patient_gamma',
-        code: 'SMR-USED-01',
-        anonymousUid: 'second_device_uid',
-        isLinked: true,
-      });
+      await assertFails(
+        db.collection('patientSessions').doc('patient_device_direct').set({
+          patientId: 'patient_beta',
+          code: 'SMR-DIRECT-1',
+          anonymousUid: 'patient_device_direct',
+          isLinked: true,
+        })
+      );
 
-      batch.update(db.collection('patientAccessCodes').doc('SMR-USED-01'), {
-        isLinked: true,
-        linkedUid: 'second_device_uid',
-        linkedAt: new Date().toISOString(),
-      });
+      await assertFails(
+        db.collection('patientAccessCodes').doc('SMR-DIRECT-1').update({
+          isLinked: true,
+          linkedUid: 'patient_device_direct',
+        })
+      );
+    });
 
-      await assertFails(batch.commit());
+    it('Allows legitimate caregiver to create and revoke their own patientAccessCode', async () => {
+      const caregiverContext = testEnv.authenticatedContext('cg_owner_01', { role: 'caregiver' });
+      const db = caregiverContext.firestore();
+
+      await assertSucceeds(
+        db.collection('patientAccessCodes').doc('SMR-CARE-01').set({
+          code: 'SMR-CARE-01',
+          patientId: 'MC-2048',
+          caregiverId: 'cg_owner_01',
+          isActive: true,
+          isLinked: false,
+          expiresAtTimestamp: validFutureTimestamp,
+        })
+      );
+
+      await assertSucceeds(
+        db.collection('patientAccessCodes').doc('SMR-CARE-01').update({
+          isActive: false,
+        })
+      );
     });
 
     it('Enforces session immutability: denies updating an existing patientSession', async () => {
@@ -252,8 +240,10 @@ describe('Smriti Care — Firestore Security Rules Test Suite', () => {
   describe('Resource Ownership: dailySteps, gameResults, emergency_settings', () => {
     beforeEach(async () => {
       await testEnv.withSecurityRulesDisabled(async (context) => {
+        const db = context.firestore();
+
         // Patient session binding
-        await context.firestore().collection('patientSessions').doc('verified_device').set({
+        await db.collection('patientSessions').doc('verified_device').set({
           patientId: 'MC-2048',
           code: 'SMR-2048-KP',
           anonymousUid: 'verified_device',
@@ -261,7 +251,7 @@ describe('Smriti Care — Firestore Security Rules Test Suite', () => {
         });
 
         // Patient record with assigned caregiver
-        await context.firestore().collection('patients').doc('MC-2048').set({
+        await db.collection('patients').doc('MC-2048').set({
           patientName: 'Mr. Ramesh Das',
           caregiverId: 'assigned_cg_uid',
         });

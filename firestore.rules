@@ -27,14 +27,14 @@ service cloud.firestore {
 
     function isCaregiver() {
       return isAuthenticated() && (
-        request.auth.token.role == 'caregiver' ||
+        ('role' in request.auth.token && request.auth.token.role == 'caregiver') ||
         userRole() == 'caregiver'
       );
     }
 
     function isDoctor() {
       return isAuthenticated() && (
-        request.auth.token.role == 'doctor' ||
+        ('role' in request.auth.token && request.auth.token.role == 'doctor') ||
         userRole() == 'doctor'
       );
     }
@@ -57,9 +57,9 @@ service cloud.firestore {
       return isCaregiver() && (
         (exists(/databases/$(database)/documents/patients/$(patientId)) &&
          (get(/databases/$(database)/documents/patients/$(patientId)).data.caregiverId == request.auth.uid ||
-          (request.auth.token.email != null && get(/databases/$(database)/documents/patients/$(patientId)).data.caregiverId == request.auth.token.email))) ||
+          ('email' in request.auth.token && request.auth.token.email != null && get(/databases/$(database)/documents/patients/$(patientId)).data.caregiverId == request.auth.token.email))) ||
         exists(/databases/$(database)/documents/caregivers/$(request.auth.uid)/patients/$(patientId)) ||
-        (request.auth.token.email != null && exists(/databases/$(database)/documents/caregivers/$(request.auth.token.email)/patients/$(patientId)))
+        ('email' in request.auth.token && request.auth.token.email != null && exists(/databases/$(database)/documents/caregivers/$(request.auth.token.email)/patients/$(patientId)))
       );
     }
 
@@ -76,7 +76,8 @@ service cloud.firestore {
     // ─────────────────────────────────────────────────────────────────────────
     // Patient Sessions: patientSessions/{sessionUid}
     // Maps Firebase Anonymous UIDs to verified patient identities.
-    // CREATE-ONLY: Immutable once written. Atomic mutual binding with code update.
+    // SERVER-ONLY CREATION: Written exclusively by verifyAndLinkPatientCode
+    // Cloud Function (Admin SDK). Clients cannot create or update sessions.
     // ─────────────────────────────────────────────────────────────────────────
     match /patientSessions/{sessionUid} {
       allow read: if isAuthenticated() && (
@@ -84,28 +85,8 @@ service cloud.firestore {
         isMedicalStaff()
       );
 
-      // A client may only bind their own anonymous UID to a patient if they
-      // supply a valid, active, unexpired, unlinked access code in the SAME atomic batch.
-      allow create: if isAuthenticated()
-        && request.auth.uid == sessionUid
-        && request.resource.data.anonymousUid == sessionUid
-        && request.resource.data.patientId is string
-        && request.resource.data.code is string
-        && exists(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code))
-        // Code must be active
-        && get(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code)).data.isActive == true
-        // Code must NOT have been linked prior to this atomic write
-        && get(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code)).data.isLinked != true
-        // Code must not be expired
-        && (!('expiresAtTimestamp' in get(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code)).data) ||
-            get(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code)).data.expiresAtTimestamp > request.time)
-        // PatientId in session must match patientId in code
-        && get(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code)).data.patientId == request.resource.data.patientId
-        // Atomic mutual binding: code must be marked isLinked=true with linkedUid=sessionUid in this batch
-        && getAfter(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code)).data.isLinked == true
-        && getAfter(/databases/$(database)/documents/patientAccessCodes/$(request.resource.data.code)).data.linkedUid == sessionUid;
-
-      // STRICT IMMUTABILITY: Sessions can never be rebound or updated
+      // Server-only creation and strict immutability
+      allow create: if false;
       allow update: if false;
       allow delete: if isAuthenticated() && (request.auth.uid == sessionUid || isCaregiver());
     }
@@ -127,33 +108,18 @@ service cloud.firestore {
       // Only authenticated caregivers can create codes; requires valid expiresAtTimestamp
       allow create: if isAuthenticated() && isCaregiver() && (
         request.resource.data.caregiverId == request.auth.uid ||
-        (request.auth.token.email != null && request.resource.data.caregiverId == request.auth.token.email)
+        ('email' in request.auth.token && request.auth.token.email != null && request.resource.data.caregiverId == request.auth.token.email)
       )
       && request.resource.data.expiresAtTimestamp is timestamp
       && request.resource.data.expiresAtTimestamp > request.time
       && request.resource.data.isActive == true
       && request.resource.data.isLinked == false;
 
-      // Updates: Caregiver managing code OR Patient atomic linking
-      allow update: if isAuthenticated() && (
-        (isCaregiver() && (
-          resource.data.caregiverId == request.auth.uid ||
-          (request.auth.token.email != null && resource.data.caregiverId == request.auth.token.email)
-        )) ||
-        (
-          resource.data.isActive == true &&
-          resource.data.isLinked != true &&
-          (
-            (resource.data.expiresAtTimestamp is timestamp && resource.data.expiresAtTimestamp > request.time) ||
-            (!('expiresAtTimestamp' in resource.data) && 'expiresAt' in resource.data)
-          ) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isLinked', 'linkedAt', 'linkedUid']) &&
-          request.resource.data.isLinked == true &&
-          request.resource.data.linkedUid == request.auth.uid &&
-          // Atomic mutual binding: patientSession document for this UID must be created in this batch
-          getAfter(/databases/$(database)/documents/patientSessions/$(request.auth.uid)).data.code == code &&
-          getAfter(/databases/$(database)/documents/patientSessions/$(request.auth.uid)).data.patientId == resource.data.patientId
-        )
+      // Updates: Strictly caregiver managing their own code (e.g., revoking).
+      // Patient code redemption is server-only via verifyAndLinkPatientCode.
+      allow update: if isAuthenticated() && isCaregiver() && (
+        resource.data.caregiverId == request.auth.uid ||
+        ('email' in request.auth.token && request.auth.token.email != null && resource.data.caregiverId == request.auth.token.email)
       );
 
       allow delete: if false;
@@ -173,7 +139,7 @@ service cloud.firestore {
       // Create: Caregiver assigning themselves
       allow create: if isAuthenticated() && isCaregiver() && (
         request.resource.data.caregiverId == request.auth.uid ||
-        (request.auth.token.email != null && request.resource.data.caregiverId == request.auth.token.email)
+        ('email' in request.auth.token && request.auth.token.email != null && request.resource.data.caregiverId == request.auth.token.email)
       );
 
       // Update: Assigned caregiver only
@@ -231,7 +197,7 @@ service cloud.firestore {
       // Profile get: Strictly Self or Doctor. No public or anonymous profile scraping.
       allow get: if isAuthenticated() && (
         request.auth.uid == caregiverId ||
-        (request.auth.token.email != null && request.auth.token.email == caregiverId) ||
+        ('email' in request.auth.token && request.auth.token.email != null && request.auth.token.email == caregiverId) ||
         isDoctor()
       );
 
@@ -239,12 +205,12 @@ service cloud.firestore {
       allow list: if isAuthenticated() && (
         isDoctor() ||
         request.auth.uid == caregiverId ||
-        (request.auth.token.email != null && request.auth.token.email == caregiverId)
+        ('email' in request.auth.token && request.auth.token.email != null && request.auth.token.email == caregiverId)
       );
 
       allow create, update: if isAuthenticated() && isCaregiver() && (
         request.auth.uid == caregiverId ||
-        (request.auth.token.email != null && request.auth.token.email == caregiverId)
+        ('email' in request.auth.token && request.auth.token.email != null && request.auth.token.email == caregiverId)
       );
 
       allow delete: if false;
@@ -252,14 +218,14 @@ service cloud.firestore {
       match /patients/{patientId} {
         allow read, write: if isAuthenticated() && isCaregiver() && (
           request.auth.uid == caregiverId ||
-          (request.auth.token.email != null && request.auth.token.email == caregiverId)
+          ('email' in request.auth.token && request.auth.token.email != null && request.auth.token.email == caregiverId)
         );
       }
 
       match /linkedPatients/{patientId} {
         allow read, write: if isAuthenticated() && isCaregiver() && (
           request.auth.uid == caregiverId ||
-          (request.auth.token.email != null && request.auth.token.email == caregiverId)
+          ('email' in request.auth.token && request.auth.token.email != null && request.auth.token.email == caregiverId)
         );
       }
     }
@@ -273,13 +239,13 @@ service cloud.firestore {
       allow list: if false;
       allow create, update: if isAuthenticated() && isCaregiver() && (
         request.resource.data.caregiverId == request.auth.uid ||
-        (request.auth.token.email != null && request.resource.data.caregiverId == request.auth.token.email)
+        ('email' in request.auth.token && request.auth.token.email != null && request.resource.data.caregiverId == request.auth.token.email)
       )
       && request.resource.data.caregiverId is string
       && request.resource.data.caregiverName is string;
       allow delete: if isAuthenticated() && isCaregiver() && (
         resource.data.caregiverId == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.caregiverId == request.auth.token.email)
+        ('email' in request.auth.token && request.auth.token.email != null && resource.data.caregiverId == request.auth.token.email)
       );
     }
 

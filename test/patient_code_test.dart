@@ -6,7 +6,12 @@
 //
 // Run: flutter test test/patient_code_test.dart
 
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:smriti_care/core/models/patient_access_code.dart';
 import 'package:smriti_care/core/models/user_model.dart';
 import 'package:smriti_care/core/services/patient_code_service.dart';
@@ -222,6 +227,94 @@ void main() {
       session.clearPatientSession();
       expect(session.anonymousUid, isNull);
       expect(session.verifiedPatientId, isNull);
+    });
+  });
+
+  group('Cloud Function Verification Fallback Security', () {
+    test('Does NOT fall back to local cache when server explicitly rejects code', () async {
+      final service = PatientCodeService.instance;
+      service.cloudAuthOverride = () async => (
+            uid: 'anon_cloud_test_uid',
+            idToken: 'fake_id_token',
+            projectId: 'smriti-care-test',
+          );
+      service.httpClientOverride = MockClient((request) async {
+        return http.Response(
+          jsonEncode({
+            'error': {
+              'status': 'ALREADY_EXISTS',
+              'message': 'This code has already been linked to a device.',
+            },
+          }),
+          409,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      // SMR-4827-KP exists in local cache as unlinked, but server rejected it.
+      final result = await service.verifyPatientCode('SMR-4827-KP');
+      expect(result.isSuccess, isFalse);
+      expect(result.errorMessage, contains('already been linked'));
+    });
+
+    test('Falls back to local cache on genuine network failure (SocketException / Timeout) without cloud trust', () async {
+      final service = PatientCodeService.instance;
+      UserSessionService.instance.clearPatientSession();
+      service.cloudAuthOverride = () async => (
+            uid: 'anon_offline_test_uid',
+            idToken: 'fake_id_token',
+            projectId: 'smriti-care-test',
+          );
+      service.httpClientOverride = MockClient((request) async {
+        throw const SocketException('Network unreachable');
+      });
+
+      final result = await service.verifyPatientCode('SMR-4827-KP');
+      expect(result.isSuccess, isTrue);
+      expect(result.patientId, 'MC-2048');
+      expect(UserSessionService.instance.isCloudVerified, isFalse);
+
+      // Also verify TimeoutException falls back cleanly without cloud verification
+      await service.resetForTesting();
+      UserSessionService.instance.clearPatientSession();
+      service.cloudAuthOverride = () async => (
+            uid: 'anon_offline_timeout_uid',
+            idToken: 'fake_id_token',
+            projectId: 'smriti-care-test',
+          );
+      service.httpClientOverride = MockClient((request) async {
+        throw TimeoutException('Request timed out');
+      });
+
+      final timeoutResult = await service.verifyPatientCode('SMR-4827-KP');
+      expect(timeoutResult.isSuccess, isTrue);
+      expect(timeoutResult.patientId, 'MC-2048');
+      expect(UserSessionService.instance.isCloudVerified, isFalse);
+    });
+
+    test('Does NOT fall back to local cache when Cloud Function returns 404 or 503', () async {
+      final service = PatientCodeService.instance;
+      UserSessionService.instance.clearPatientSession();
+      service.cloudAuthOverride = () async => (
+            uid: 'anon_404_test_uid',
+            idToken: 'fake_id_token',
+            projectId: 'smriti-care-test',
+          );
+      service.httpClientOverride = MockClient((request) async {
+        return http.Response('Not Found', 404);
+      });
+
+      final res404 = await service.verifyPatientCode('SMR-4827-KP');
+      expect(res404.isSuccess, isFalse);
+      expect(UserSessionService.instance.isCloudVerified, isFalse);
+
+      service.httpClientOverride = MockClient((request) async {
+        return http.Response('Service Unavailable', 503);
+      });
+
+      final res503 = await service.verifyPatientCode('SMR-4827-KP');
+      expect(res503.isSuccess, isFalse);
+      expect(UserSessionService.instance.isCloudVerified, isFalse);
     });
   });
 }

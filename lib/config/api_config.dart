@@ -30,7 +30,7 @@ class ApiConfig {
   /// Defaults to the laptop's Mobile Hotspot IP or Wi-Fi LAN IP.
   static const String defaultUrl = String.fromEnvironment(
     'BACKEND_URL',
-    defaultValue: 'http://192.168.137.1:8000',
+    defaultValue: 'http://10.174.10.197:8000',
   );
 
   /// Active default URL used by services across the app.
@@ -40,7 +40,7 @@ class ApiConfig {
   static const String hotspotUrl = 'http://192.168.137.1:8000';
 
   /// Laptop Wi-Fi LAN IP (update as needed from `ipconfig`).
-  static const String wifiLanUrl = 'http://10.21.226.78:8000';
+  static const String wifiLanUrl = 'http://10.174.10.197:8000';
 
   /// ADB reverse over USB cable.
   static const String usbUrl = 'http://127.0.0.1:8000';

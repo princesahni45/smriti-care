@@ -32,7 +32,7 @@ export const verifyAndLinkPatientCode = onCall(async (request) => {
   }
 
   const cleanCode = rawCode.trim().toUpperCase();
-  if (cleanCode.length < 7) {
+  if (!/^SMR-[A-Z0-9]{4}-[A-Z0-9]{2}$/.test(cleanCode)) {
     throw new HttpsError("invalid-argument", "Invalid access code format.");
   }
 

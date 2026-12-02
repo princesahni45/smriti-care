@@ -4,7 +4,9 @@
   "description": "Firestore Security Rules unit tests using @firebase/rules-unit-testing",
   "main": "firestore_rules.spec.js",
   "scripts": {
-    "test": "mocha firestore_rules.spec.js --timeout 20000"
+    "test": "mocha *.spec.js --timeout 20000",
+    "test:rules": "mocha firestore_rules.spec.js --timeout 20000",
+    "test:functions": "mocha cloud_function.spec.js --timeout 20000"
   },
   "dependencies": {},
   "devDependencies": {

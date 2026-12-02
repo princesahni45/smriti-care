@@ -67,6 +67,12 @@ class PatientCodeService {
   final Map<String, PatientAccessCode> _localCodes = {};
   bool _isInitialized = false;
 
+  @visibleForTesting
+  http.Client? httpClientOverride;
+
+  @visibleForTesting
+  Future<({String uid, String idToken, String projectId})?> Function()? cloudAuthOverride;
+
   /// Check whether Firebase/Firestore is available and initialized.
   bool get _isFirebaseAvailable {
     try {
@@ -116,6 +122,8 @@ class PatientCodeService {
   Future<void> resetForTesting() async {
     _localCodes.clear();
     _isInitialized = false;
+    httpClientOverride = null;
+    cloudAuthOverride = null;
     try {
       final file = await _getStorageFile();
       if (await file.exists()) {
@@ -384,22 +392,40 @@ class PatientCodeService {
   /// 5. Execute atomic WriteBatch linking the code and creating patientSessions/{uid}.
   /// 6. Return success with elderly-friendly error handling.
   /// Calls the secure Cloud Function verifyAndLinkPatientCode if deployed.
+  ///
+  /// Returns:
+  /// - `success: true` when the server accepts and links the code.
+  /// - `success: false` when the server explicitly rejects the code (must NOT fall back).
+  /// - `null` only when the backend is unreachable / offline / not configured.
   Future<({bool success, String? patientId, String? patientName, String? error})?> _callCloudFunctionVerification({
     required String code,
     required String anonymousUid,
   }) async {
+    http.Client? ownedClient;
     try {
-      if (Firebase.apps.isEmpty) return null;
-      final user = FirebaseAuth.instance.currentUser;
-      if (user == null) return null;
-      final token = await user.getIdToken();
-      final projectId = Firebase.app().options.projectId;
-      if (projectId.isEmpty) return null;
+      String? token;
+      String projectId = '';
+
+      if (cloudAuthOverride != null) {
+        final authInfo = await cloudAuthOverride!();
+        if (authInfo == null) return null;
+        token = authInfo.idToken;
+        projectId = authInfo.projectId;
+      } else {
+        if (Firebase.apps.isEmpty) return null;
+        final user = FirebaseAuth.instance.currentUser;
+        if (user == null) return null;
+        token = await user.getIdToken();
+        projectId = Firebase.app().options.projectId;
+      }
+
+      if (token == null || token.isEmpty || projectId.isEmpty) return null;
 
       final url = Uri.parse(
         'https://us-central1-$projectId.cloudfunctions.net/verifyAndLinkPatientCode',
       );
-      final response = await http.post(
+      final client = httpClientOverride ?? (ownedClient = http.Client());
+      final response = await client.post(
         url,
         headers: {
           'Content-Type': 'application/json',
@@ -411,19 +437,52 @@ class PatientCodeService {
       ).timeout(const Duration(seconds: 6));
 
       if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-        final data = decoded['result'] ?? decoded['data'];
-        if (data is Map<String, dynamic> && data['success'] == true) {
-          return (
-            success: true,
-            patientId: data['patientId'] as String?,
-            patientName: data['patientName'] as String?,
-            error: null,
-          );
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic>) {
+          final data = decoded['result'] ?? decoded['data'];
+          if (data is Map<String, dynamic> && data['success'] == true) {
+            return (
+              success: true,
+              patientId: data['patientId'] as String?,
+              patientName: data['patientName'] as String?,
+              error: null,
+            );
+          }
         }
+        return (
+          success: false,
+          patientId: null,
+          patientName: null,
+          error: 'That code could not be verified. Please ask your caregiver to check it.',
+        );
       }
+
+      // Parse structured Firebase Callable error responses or any non-200 HTTP
+      // response (e.g. 404 undeployed/missing endpoint, 5xx misconfigured server).
+      // An HTTP response means the device is online; do NOT fall back to local/client redemption.
+      String errorMessage = 'Verification service unavailable. Please try again later.';
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic> && decoded['error'] is Map<String, dynamic>) {
+          final errorMap = decoded['error'] as Map<String, dynamic>;
+          final message = errorMap['message']?.toString();
+          if (message != null && message.isNotEmpty) {
+            errorMessage = message;
+          }
+        }
+      } catch (_) {
+        // Non-JSON HTTP error (e.g. 404 HTML / 502 / 503) -> still an explicit online failure
+      }
+      return (
+        success: false,
+        patientId: null,
+        patientName: null,
+        error: errorMessage,
+      );
     } catch (_) {
-      // Cloud Function unreachable or not configured; fall back to local/batch verification
+      // Network error, timeout, or Firebase unavailable -> treat as offline/unreachable
+    } finally {
+      ownedClient?.close();
     }
     return null;
   }
@@ -453,25 +512,30 @@ class PatientCodeService {
     // 1. Authenticate anonymously with Firebase Auth FIRST (if available)
     // Ensures client has request.auth.uid for authenticated Firestore calls.
     String? anonymousUid;
-    try {
-      if (Firebase.apps.isNotEmpty) {
-        final auth = FirebaseAuth.instance;
-        User? user = auth.currentUser;
-        if (user != null && !user.isAnonymous) {
-          // If previously logged in with email/password (caregiver), sign out
-          await auth.signOut();
-          user = null;
+    if (cloudAuthOverride != null) {
+      final authInfo = await cloudAuthOverride!();
+      anonymousUid = authInfo?.uid;
+    } else {
+      try {
+        if (Firebase.apps.isNotEmpty) {
+          final auth = FirebaseAuth.instance;
+          User? user = auth.currentUser;
+          if (user != null && !user.isAnonymous) {
+            // If previously logged in with email/password (caregiver), sign out
+            await auth.signOut();
+            user = null;
+          }
+          if (user == null) {
+            final cred = await auth.signInAnonymously();
+            user = cred.user;
+          }
+          if (user != null) {
+            anonymousUid = user.uid;
+          }
         }
-        if (user == null) {
-          final cred = await auth.signInAnonymously();
-          user = cred.user;
-        }
-        if (user != null) {
-          anonymousUid = user.uid;
-        }
+      } catch (e) {
+        debugPrint('[PatientCodeService] Anonymous auth note (offline or test environment): $e');
       }
-    } catch (e) {
-      debugPrint('[PatientCodeService] Anonymous auth note (offline or test environment): $e');
     }
 
     // 2. Attempt trusted Cloud Function redemption first (Priority 2)
@@ -480,35 +544,42 @@ class PatientCodeService {
         code: clean,
         anonymousUid: anonymousUid,
       );
-      if (cloudRes != null && cloudRes.success && cloudRes.patientId != null) {
-        final verifiedPatientId = cloudRes.patientId!;
-        final verifiedPatientName = cloudRes.patientName ?? 'Patient';
+      if (cloudRes != null) {
+        if (cloudRes.success && cloudRes.patientId != null) {
+          final verifiedPatientId = cloudRes.patientId!;
+          final verifiedPatientName = cloudRes.patientName ?? 'Patient';
 
-        UserSessionService.instance.setVerifiedPatientSession(
-          anonymousUid: anonymousUid,
-          patientId: verifiedPatientId,
-          isCloudVerified: true,
+          UserSessionService.instance.setVerifiedPatientSession(
+            anonymousUid: anonymousUid,
+            patientId: verifiedPatientId,
+            isCloudVerified: true,
+          );
+          await CaregiverService.instance.selectPatient(verifiedPatientId);
+          UserSessionService.instance.setActiveRole(UserRole.patient);
+
+          final cloudCode = PatientAccessCode(
+            code: clean,
+            patientId: verifiedPatientId,
+            caregiverId: '',
+            patientName: verifiedPatientName,
+            caregiverName: '',
+            createdAt: DateTime.now(),
+            expiresAt: DateTime.now().add(const Duration(days: 30)),
+            isActive: true,
+            isLinked: true,
+            linkedAt: DateTime.now(),
+          );
+
+          _localCodes[clean] = cloudCode;
+          await _persistLocal();
+
+          return PatientCodeVerificationResult.success(cloudCode);
+        }
+
+        // Explicit server rejection: NEVER fall back to local cache or client-side batching.
+        return PatientCodeVerificationResult.failure(
+          cloudRes.error ?? 'That code could not be verified. Please ask your caregiver to check it.',
         );
-        await CaregiverService.instance.selectPatient(verifiedPatientId);
-        UserSessionService.instance.setActiveRole(UserRole.patient);
-
-        final cloudCode = PatientAccessCode(
-          code: clean,
-          patientId: verifiedPatientId,
-          caregiverId: '',
-          patientName: verifiedPatientName,
-          caregiverName: '',
-          createdAt: DateTime.now(),
-          expiresAt: DateTime.now().add(const Duration(days: 30)),
-          isActive: true,
-          isLinked: true,
-          linkedAt: DateTime.now(),
-        );
-
-        _localCodes[clean] = cloudCode;
-        await _persistLocal();
-
-        return PatientCodeVerificationResult.success(cloudCode);
       }
     }
 
@@ -540,52 +611,23 @@ class PatientCodeService {
       );
     }
 
-    // 5. Atomic Batch: create patientSessions and link patientAccessCodes simultaneously
+    // 5. Offline-only local redemption (no client-side Firestore WriteBatch).
+    // Cloud sessions are created exclusively by verifyAndLinkPatientCode.
     final updated = foundCode.copyWith(
       isLinked: true,
       linkedAt: DateTime.now(),
     );
 
-    bool cloudBatchCommitted = false;
-    final db = _firestore;
-    if (db != null && anonymousUid != null) {
-      try {
-        final batch = db.batch();
-        final sessionDoc = db.collection('patientSessions').doc(anonymousUid);
-        final codeDoc = db.collection('patientAccessCodes').doc(clean);
-
-        batch.set(sessionDoc, {
-          'patientId': updated.patientId,
-          'code': clean,
-          'anonymousUid': anonymousUid,
-          'createdAt': FieldValue.serverTimestamp(),
-          'isLinked': true,
-        });
-
-        final updatePayload = <String, dynamic>{
-          'isLinked': true,
-          'linkedAt': DateTime.now().toIso8601String(),
-          'linkedUid': anonymousUid,
-        };
-        batch.update(codeDoc, updatePayload);
-
-        await batch.commit();
-        cloudBatchCommitted = true;
-      } catch (e) {
-        debugPrint('[PatientCodeService] Atomic batch commit note: $e');
-      }
-    }
-
     // 6. Update local cache
     _localCodes[clean] = updated;
     await _persistLocal();
 
-    // 7. Update session in memory (mark cloud verified only if cloud committed)
+    // 7. Update session in memory (offline local verification is NEVER cloud-verified)
     if (anonymousUid != null) {
       UserSessionService.instance.setVerifiedPatientSession(
         anonymousUid: anonymousUid,
         patientId: updated.patientId,
-        isCloudVerified: cloudBatchCommitted,
+        isCloudVerified: false,
       );
     }
     await CaregiverService.instance.selectPatient(updated.patientId);
